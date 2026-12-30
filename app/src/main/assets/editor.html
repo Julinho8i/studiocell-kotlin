@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>StudioCell Editor</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    background: #1e1e1e;
+    overflow: hidden;
+  }
+  #container {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  #error {
+    display: none;
+    position: fixed;
+    inset: 0;
+    color: #f48771;
+    background: #1e1e1e;
+    font-family: monospace;
+    font-size: 13px;
+    padding: 16px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<div id="container"></div>
+<div id="error"></div>
+
+<script src="monaco/vs/loader.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  function showError(msg) {
+    try {
+      var el = document.getElementById('error');
+      if (el) { el.style.display = 'block'; el.textContent = String(msg); }
+    } catch (e) { /* ignore */ }
+  }
+
+  function bridgeCall(method, arg1, arg2) {
+    try {
+      var b = window.AndroidEditor;
+      if (b && typeof b[method] === 'function') {
+        if (arguments.length >= 3) b[method](arg1, arg2);
+        else if (arguments.length === 2) b[method](arg1);
+        else b[method]();
+        return true;
+      }
+    } catch (e) { /* bridge absent / failing: stay silent */ }
+    return false;
+  }
+
+  // path -> monaco model. Keeping models alive preserves undo stacks per file.
+  var models = new Map();
+  var activePath = '';
+  var editor = null;
+  var debounceTimer = null;
+  var suppressChange = false;
+
+  function resolveLanguage(path, language) {
+    try {
+      var lang = (language || '').trim();
+      var ext = '';
+      var m = /([^\.\/]+)$/.exec(path || '');
+      if (m) ext = m[1].toLowerCase();
+      var aliases = {
+        'kts': 'kotlin', 'kt': 'kotlin',
+        'gradle': 'groovy',
+        'properties': 'ini',
+        'yml': 'yaml', 'yaml': 'yaml',
+        'md': 'markdown',
+        'sh': 'shell',
+        'txt': 'plaintext',
+        'htm': 'html'
+      };
+      if (!lang) lang = aliases[ext] || ext || 'plaintext';
+      else if (aliases[lang.toLowerCase()]) lang = aliases[lang.toLowerCase()];
+
+      if (window.monaco && monaco.languages && monaco.languages.getLanguages) {
+        var known = monaco.languages.getLanguages().some(function (l) { return l.id === lang; });
+        if (!known) return 'plaintext';
+      }
+      return lang;
+    } catch (e) {
+      return 'plaintext';
+    }
+  }
+
+  function activeModel() {
+    try { return editor ? editor.getModel() : null; } catch (e) { return null; }
+  }
+
+  function scheduleNotify() {
+    try {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(function () {
+        debounceTimer = null;
+        if (suppressChange) return;
+        try {
+          var model = activeModel();
+          if (!model) return;
+          bridgeCall('onChange', activePath, model.getValue());
+        } catch (e) { /* ignore */ }
+      }, 300);
+    } catch (e) { /* ignore */ }
+  }
+
+  function replaceRange(model, range, text) {
+    suppressChange = true;
+    try {
+      model.pushEditOperations([], [{ range: range, text: text || '' }], function () { return null; });
+    } finally {
+      suppressChange = false;
+    }
+  }
+
+  window.StudioEditor = {
+    setFile: function (path, content, language) {
+      try {
+        if (!editor) return '';
+        path = (path === null || path === undefined || path === '') ? 'untitled' : String(path);
+        content = (content === null || content === undefined) ? '' : String(content);
+        var lang = resolveLanguage(path, language);
+        var model = models.get(path);
+        if (!model) {
+          model = monaco.editor.createModel(content, lang, monaco.Uri.parse('studiocell:///' + encodeURIComponent(path)));
+          models.set(path, model);
+        } else {
+          // External content differing from the live model: apply it (undo preserved via pushEditOperations).
+          if (content !== model.getValue()) {
+            replaceRange(model, model.getFullModelRange(), content);
+          }
+          try {
+            if (model.getLanguageId && model.getLanguageId() !== lang &&
+                monaco.editor.setModelLanguage) {
+              monaco.editor.setModelLanguage(model, lang);
+            }
+          } catch (e) { /* ignore */ }
+        }
+        activePath = path;
+        editor.setModel(model);
+        try { editor.focus(); } catch (e) { /* ignore */ }
+        return model.getValue();
+      } catch (e) {
+        showError('setFile: ' + e);
+        return '';
+      }
+    },
+
+    getContent: function () {
+      try {
+        var model = activeModel();
+        return model ? model.getValue() : '';
+      } catch (e) { return ''; }
+    },
+
+    getSelection: function () {
+      try {
+        var model = activeModel();
+        if (!editor || !model) return '';
+        var sel = editor.getSelection();
+        if (!sel || sel.isEmpty()) return '';
+        return model.getValueInRange(sel);
+      } catch (e) { return ''; }
+    },
+
+    insertText: function (text) {
+      try {
+        if (!editor) return;
+        var model = activeModel();
+        if (!model) return;
+        text = (text === null || text === undefined) ? '' : String(text);
+        var sel = editor.getSelection();
+        var range = sel && !sel.isEmpty() ? sel : editor.getPosition();
+        if (!sel || sel.isEmpty()) {
+          var pos = editor.getPosition() || { lineNumber: 1, column: 1 };
+          range = new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column);
+        }
+        editor.executeEdits('studiocell', [{ range: range, text: text, forceMoveMarkers: true }]);
+        try { editor.focus(); } catch (e) { /* ignore */ }
+      } catch (e) { /* ignore */ }
+    },
+
+    replaceSelection: function (text) {
+      try {
+        if (!editor) return;
+        var model = activeModel();
+        if (!model) return;
+        text = (text === null || text === undefined) ? '' : String(text);
+        var sel = editor.getSelection();
+        var range;
+        if (sel && !sel.isEmpty()) {
+          range = sel;
+        } else {
+          var pos = editor.getPosition() || { lineNumber: 1, column: 1 };
+          range = new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column);
+        }
+        editor.executeEdits('studiocell', [{ range: range, text: text, forceMoveMarkers: true }]);
+        try { editor.focus(); } catch (e) { /* ignore */ }
+      } catch (e) { /* ignore */ }
+    },
+
+    replaceAll: function (text) {
+      try {
+        if (!editor) return;
+        var model = activeModel();
+        if (!model) return;
+        text = (text === null || text === undefined) ? '' : String(text);
+        editor.executeEdits('studiocell', [{
+          range: model.getFullModelRange(), text: text, forceMoveMarkers: true
+        }]);
+        try { editor.focus(); } catch (e) { /* ignore */ }
+      } catch (e) { /* ignore */ }
+    },
+
+    gotoLine: function (line) {
+      try {
+        if (!editor) return;
+        var model = activeModel();
+        if (!model) return;
+        var n = parseInt(line, 10);
+        if (isNaN(n) || n < 1) n = 1;
+        var max = model.getLineCount() || 1;
+        if (n > max) n = max;
+        editor.revealLineInCenter(n);
+        editor.setPosition({ lineNumber: n, column: 1 });
+        try { editor.focus(); } catch (e) { /* ignore */ }
+      } catch (e) { /* ignore */ }
+    }
+  };
+
+  function start() {
+    try {
+      if (!window.require || !window.require.config) {
+        showError('Monaco loader not found (monaco/vs/loader.js failed to load).');
+        bridgeCall('onReady');
+        return;
+      }
+      window.require.config({ paths: { vs: 'monaco/vs' } });
+      window.require(['vs/editor/editor.main'], function () {
+        try {
+          editor = monaco.editor.create(document.getElementById('container'), {
+            value: '',
+            language: 'plaintext',
+            theme: 'vs-dark',
+            automaticLayout: true,
+            minimap: { enabled: false },
+            fontSize: 14,
+            tabSize: 4,
+            scrollBeyondLastLine: false
+          });
+          editor.onDidChangeModelContent(function () {
+            if (!suppressChange) scheduleNotify();
+          });
+        } catch (e) {
+          showError('Failed to create editor: ' + e);
+        }
+        // Ready only once StudioEditor is actually usable; Kotlin re-calls setFile then.
+        bridgeCall('onReady');
+      }, function (err) {
+        showError('Failed to load Monaco: ' + err);
+        bridgeCall('onReady');
+      });
+    } catch (e) {
+      showError('start: ' + e);
+      bridgeCall('onReady');
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    start();
+  }
+})();
+</script>
+</body>
+</html>
